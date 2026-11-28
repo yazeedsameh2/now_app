@@ -34,12 +34,10 @@ jobs:
           unzip -q -o now_app.zip -d now_project
           test -f now_project/pubspec.yaml || {
             echo "pubspec.yaml was not found at the root of the extracted archive."
-            echo "Archive contents:"
             unzip -Z1 now_app.zip | head -80
             exit 1
           }
           echo "NOW project extracted successfully."
-          ls -la now_project | head -40
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -62,8 +60,8 @@ jobs:
         if: always()
         run: |
           git add -A
-          dart format $FORMAT_PATHS
-          git diff > formatting.patch
+          dart format $FORMAT_PATHS || true
+          git diff > formatting.patch || true
           wc -l formatting.patch
       - uses: actions/upload-artifact@v7
         if: always()
@@ -81,7 +79,7 @@ jobs:
           retention-days: 3
 
   android:
-    name: Android release APK (arm64, small)
+    name: Android release APK (arm64, signed)
     needs: verify
     runs-on: ubuntu-latest
     defaults:
@@ -111,22 +109,40 @@ jobs:
           cache: true
       - name: Generate Android platform folder
         run: |
-          # The source archive may contain only notification resource files
-          # under android/, which is not a complete Flutter Android project.
-          # Check for the actual Gradle app file, not merely the directory.
+          # The archive only carries notification resource files under android/,
+          # which is not a complete Flutter Android project: check for Gradle.
           if [ ! -f android/app/build.gradle.kts ] && [ ! -f android/app/build.gradle ]; then
-            rm -rf android "$RUNNER_TEMP/scaffold"
+            rm -rf "$RUNNER_TEMP/scaffold"
             flutter create --platforms=android --project-name now_app \
               --org com.example.now "$RUNNER_TEMP/scaffold"
             test -f "$RUNNER_TEMP/scaffold/android/app/build.gradle.kts" -o \
                  -f "$RUNNER_TEMP/scaffold/android/app/build.gradle"
-            cp -r "$RUNNER_TEMP/scaffold/android" android
+            cp -r "$RUNNER_TEMP/scaffold/android/." android/
           fi
+      # A permanent signing key is what lets a new APK install OVER the old
+      # one. Without it every run gets a new random debug key and Android
+      # reports a conflict with the installed app.
+      - name: Prepare release signing
+        env:
+          NOW_KEYSTORE_BASE64: ${{ secrets.NOW_KEYSTORE_BASE64 }}
+          NOW_KEYSTORE_PASSWORD: ${{ secrets.NOW_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$NOW_KEYSTORE_BASE64" ] || [ -z "$NOW_KEYSTORE_PASSWORD" ]; then
+            echo "::error title=Signing secrets are missing::Create the repository secrets NOW_KEYSTORE_BASE64 and NOW_KEYSTORE_PASSWORD (Settings > Secrets and variables > Actions). Without a fixed key every build has a different signature and Android refuses to update the installed app."
+            exit 1
+          fi
+          echo "$NOW_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/now-release.jks"
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=now_release\nstoreFile=%s\n' \
+            "$NOW_KEYSTORE_PASSWORD" "$NOW_KEYSTORE_PASSWORD" "$RUNNER_TEMP/now-release.jks" \
+            > android/key.properties
+          echo "Signing key prepared."
       - name: Show Android toolchain (for diagnosis)
         run: |
           cat android/settings.gradle.kts || cat android/settings.gradle || true
           cat android/gradle/wrapper/gradle-wrapper.properties || true
-      - name: Patch Android for notifications
+      - name: Patch Android (signing, notifications)
+        env:
+          NOW_REQUIRE_SIGNING: "1"
         run: python3 tool/patch_android.py
       - run: flutter pub get
       - name: Generate NOW launcher icons
@@ -134,12 +150,20 @@ jobs:
       - name: Generate code (drift)
         run: dart run build_runner build --delete-conflicting-outputs
       - run: flutter gen-l10n
-      # One ABI only (arm64: virtually every phone made after 2017), release
-      # mode: much smaller than a universal debug APK.
+      # One ABI only (arm64: virtually every phone made after 2017). The build
+      # number is minutes since 1970: it always grows, so each build is a valid
+      # update of the previous one, even if this workflow is renamed or reset.
       - name: Build release APK
-        run: flutter build apk --release --target-platform android-arm64
-      - name: Report APK size
-        run: ls -l build/app/outputs/flutter-apk/app-release.apk
+        run: |
+          BUILD_NUMBER=$(( $(date -u +%s) / 60 ))
+          echo "versionCode = $BUILD_NUMBER"
+          flutter build apk --release --target-platform android-arm64 --build-number="$BUILD_NUMBER"
+      - name: Report APK size and signing certificate
+        continue-on-error: true
+        run: |
+          ls -l build/app/outputs/flutter-apk/app-release.apk
+          APKSIGNER=$(ls -d "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$APKSIGNER" verify --print-certs build/app/outputs/flutter-apk/app-release.apk | grep -E "DN|SHA-256" | head -4
       # Uploaded as a plain .apk (no zip), so it installs straight from download.
       - uses: actions/upload-artifact@v7
         with:
@@ -166,11 +190,6 @@ jobs:
           rm -rf now_project
           mkdir -p now_project
           unzip -q -o now_app.zip -d now_project
-          test -f now_project/pubspec.yaml || {
-            echo "pubspec.yaml was not found at the root of the extracted archive."
-            unzip -Z1 now_app.zip | head -80
-            exit 1
-          }
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
