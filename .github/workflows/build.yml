@@ -131,10 +131,26 @@ jobs:
             echo "::error title=Signing secrets are missing::Create the repository secrets NOW_KEYSTORE_BASE64 and NOW_KEYSTORE_PASSWORD (Settings > Secrets and variables > Actions). Without a fixed key every build has a different signature and Android refuses to update the installed app."
             exit 1
           fi
-          echo "$NOW_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/now-release.jks"
+          # Pasting from a phone often adds invisible characters (spaces, line
+          # breaks, right-to-left marks). Keep only the characters that can be
+          # part of the values and report what was removed.
+          B64=$(printf '%s' "$NOW_KEYSTORE_BASE64" | LC_ALL=C tr -dc 'A-Za-z0-9+/=')
+          PW=$(printf '%s' "$NOW_KEYSTORE_PASSWORD" | LC_ALL=C tr -dc 'A-Za-z0-9')
+          echo "Keystore secret: ${#NOW_KEYSTORE_BASE64} characters stored, ${#B64} usable (expected 3524)."
+          echo "Password secret: ${#NOW_KEYSTORE_PASSWORD} characters stored, ${#PW} usable (expected 28)."
+          if ! printf '%s' "$B64" | base64 -d > "$RUNNER_TEMP/now-release.jks" 2>/dev/null; then
+            echo "::error title=Keystore secret is damaged::NOW_KEYSTORE_BASE64 is not valid base64. Copy ONLY the long line from the secrets file, with nothing before or after it."
+            exit 1
+          fi
+          if ! keytool -list -keystore "$RUNNER_TEMP/now-release.jks" -storepass "$PW" -alias now_release > "$RUNNER_TEMP/keytool.txt" 2>&1; then
+            echo "::error title=Keystore cannot be opened::The keystore decoded, but the password (or the data) is wrong. Check NOW_KEYSTORE_PASSWORD and the length of the keystore secret."
+            sed 's/^/keytool: /' "$RUNNER_TEMP/keytool.txt" | head -5
+            exit 1
+          fi
+          echo "Certificate fingerprint (must equal the one in your secrets file):"
+          grep -E "SHA-?256" "$RUNNER_TEMP/keytool.txt" | head -1
           printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=now_release\nstoreFile=%s\n' \
-            "$NOW_KEYSTORE_PASSWORD" "$NOW_KEYSTORE_PASSWORD" "$RUNNER_TEMP/now-release.jks" \
-            > android/key.properties
+            "$PW" "$PW" "$RUNNER_TEMP/now-release.jks" > android/key.properties
           echo "Signing key prepared."
       - name: Show Android toolchain (for diagnosis)
         run: |
